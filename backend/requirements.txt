@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+pydantic
+python-dotenv
+email-validator
+passlib[bcrypt]
+PyJWT
+google-genai
+groq
+openai
+bcrypt==4.0.1
