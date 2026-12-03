@@ -5,11 +5,20 @@ import secrets
 
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Header,
+    Depends
+)
+
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from app.auth_routes import router as auth_router
+from app.auth_routes import (
+    router as auth_router,
+    get_current_user
+)
 
 from app.database import init_db, connect
 from app.schemas import TicketIn, TicketUpdate
@@ -17,7 +26,9 @@ from app.schemas import TicketIn, TicketUpdate
 from app.services.ai_gateway import (
     analyze,
     verify,
-    parse_json
+    parse_json,
+    ProviderAuthenticationError,
+    ProviderRequestError
 )
 
 from app.services.validation import (
@@ -43,12 +54,12 @@ from app.services import ai_gateway
 
 
 # --------------------------------------------------
-# APPLICATION CONFIGURATION
+# 1. APPLICATION CONFIGURATION
 # --------------------------------------------------
 
 app = FastAPI(
     title="AI Customer Support Ticket Management System",
-    version="3.1"
+    version="4.1"
 )
 
 allowed_origins = [
@@ -70,7 +81,7 @@ app.add_middleware(
 
 
 # --------------------------------------------------
-# AUTHENTICATION ROUTES
+# 2. AUTHENTICATION ROUTES
 # --------------------------------------------------
 
 app.include_router(
@@ -81,7 +92,7 @@ app.include_router(
 
 
 # --------------------------------------------------
-# STARTUP
+# 3. STARTUP AND BASIC ROUTES
 # --------------------------------------------------
 
 @app.on_event("startup")
@@ -94,48 +105,191 @@ def root():
     return {
         "name": app.title,
         "status": "running",
-        "version": "3.1",
+        "version": "4.1",
         "docs": "/docs"
     }
 
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok"
+    }
 
 
 # --------------------------------------------------
-# HELPER: LONG-CONTEXT CHUNKING
+# 4. USER ACCESS HELPERS
+# --------------------------------------------------
+
+def is_admin(user):
+    return user.get("role") == "admin"
+
+
+def get_owned_ticket(ticket_id, user):
+
+    with connect() as c:
+
+        if is_admin(user):
+
+            row = c.execute(
+                """
+                SELECT *
+                FROM tickets
+                WHERE id=?
+                """,
+                (ticket_id,)
+            ).fetchone()
+
+        else:
+
+            row = c.execute(
+                """
+                SELECT *
+                FROM tickets
+                WHERE id=? AND user_id=?
+                """,
+                (ticket_id, user["id"])
+            ).fetchone()
+
+    if not row:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Ticket not found"
+        )
+
+    return dict(row)
+
+
+# --------------------------------------------------
+# 5. SAFE PROVIDER ERROR CLASSIFICATION
+# --------------------------------------------------
+
+def get_safe_provider_error(error):
+
+    if isinstance(error, ProviderAuthenticationError):
+        return "authentication"
+
+    if isinstance(error, ProviderRequestError):
+        return error.reason
+
+    message = str(error).lower()
+
+    safe_categories = [
+        "authentication",
+        "rate_limit",
+        "provider_server_error",
+        "connection_error",
+        "request_error",
+        "empty_response"
+    ]
+
+    found = [
+        category
+        for category in safe_categories
+        if category in message
+    ]
+
+    if found:
+        return ", ".join(dict.fromkeys(found))
+
+    return type(error).__name__
+
+
+# --------------------------------------------------
+# 6. PROVIDER FAILURE AUDIT LOGGING
+# --------------------------------------------------
+
+def log_provider_failure(
+    user_id,
+    provider,
+    stage,
+    message
+):
+
+    safe_details = {
+        "provider": provider,
+        "stage": stage,
+        "error": message,
+        "note": "Sensitive credentials are not stored in this log."
+    }
+
+    try:
+
+        with connect() as c:
+
+            c.execute(
+                """
+                INSERT INTO audit_logs(
+                    ticket_id,
+                    action,
+                    details,
+                    user_id
+                )
+                VALUES(NULL, ?, ?, ?)
+                """,
+                (
+                    "AI_PROVIDER_FAILURE",
+                    json.dumps(safe_details),
+                    user_id
+                )
+            )
+
+    except Exception:
+        # Never replace the original provider error
+        # with a secondary logging error.
+        pass
+
+
+# --------------------------------------------------
+# 7. LONG-CONTEXT CHUNKING
 # --------------------------------------------------
 
 def split_text_into_chunks(text, max_tokens=1000):
 
     if max_tokens < 1:
-        raise ValueError("Chunk token limit must be positive")
+
+        raise ValueError(
+            "Chunk token limit must be positive"
+        )
 
     max_chars = max_tokens * 4
 
     chunks = []
 
     for start in range(0, len(text), max_chars):
-        chunks.append(text[start:start + max_chars])
+
+        chunks.append(
+            text[start:start + max_chars]
+        )
 
     return chunks
 
 
 # --------------------------------------------------
-# HELPER: VERIFICATION FAILURE HANDLING
+# 8. VERIFICATION FAILURE HANDLING
 # --------------------------------------------------
 
 def safe_verify(complaint, result):
 
     try:
-        verification = verify(complaint, result)
+
+        verification = verify(
+            complaint,
+            result
+        )
 
         if not isinstance(verification, dict):
-            raise ValueError("Invalid verification response")
+
+            raise ValueError(
+                "Invalid verification response"
+            )
 
         return verification
+
+    except ProviderAuthenticationError:
+        # Authentication errors must reach create_ticket.
+        raise
 
     except Exception as error:
 
@@ -145,29 +299,43 @@ def safe_verify(complaint, result):
             "result": None,
             "mode": "unavailable",
             "human_review_required": True,
-            "errors": [str(error)[:300]]
+            "errors": [
+                get_safe_provider_error(error)
+            ]
         }
 
 
 # --------------------------------------------------
-# TICKET CREATION
+# 9. TICKET CREATION
 # --------------------------------------------------
 
 @app.post("/api/tickets")
-def create_ticket(payload: TicketIn):
+def create_ticket(
+    payload: TicketIn,
+    current_user: dict = Depends(get_current_user)
+):
 
     data = payload.model_dump()
 
-    # 1. Validate required fields.
+    user_id = current_user["id"]
+
+    # ----------------------------------------------
+    # STEP 1: INPUT COMPLETENESS VALIDATION
+    # ----------------------------------------------
+
     completeness = detect_incomplete_input(data)
 
     if not completeness["complete"]:
+
         raise HTTPException(
             status_code=422,
             detail=completeness
         )
 
-    # 2. Check deterministic business rules.
+    # ----------------------------------------------
+    # STEP 2: BUSINESS RULE VALIDATION
+    # ----------------------------------------------
+
     with connect() as c:
 
         existing = [
@@ -181,24 +349,42 @@ def create_ticket(payload: TicketIn):
             ).fetchall()
         ]
 
-    valid, message = validate_ticket_action(data, existing)
+    valid, message = validate_ticket_action(
+        data,
+        existing
+    )
 
     if not valid:
-        raise HTTPException(409, message)
 
-    # 3. Check contradictory information.
-    contradiction = detect_contradictions(data["complaint"])
+        raise HTTPException(
+            status_code=409,
+            detail=message
+        )
+
+    # ----------------------------------------------
+    # STEP 3: CONTRADICTION DETECTION
+    # ----------------------------------------------
+
+    contradiction = detect_contradictions(
+        data["complaint"]
+    )
 
     # Contradictory tickets can be submitted,
     # but they require human review.
 
-    # 4. Estimate input tokens.
-    input_tokens = estimate_tokens(data["complaint"])
+    # ----------------------------------------------
+    # STEP 4: INPUT TOKEN MANAGEMENT
+    # ----------------------------------------------
+
+    input_tokens = estimate_tokens(
+        data["complaint"]
+    )
 
     if not within_token_limit(
         data["complaint"],
         data["max_input_tokens"]
     ):
+
         raise HTTPException(
             status_code=413,
             detail={
@@ -208,7 +394,10 @@ def create_ticket(payload: TicketIn):
             }
         )
 
-    # 5. Estimate analysis and verification cost.
+    # ----------------------------------------------
+    # STEP 5: ESTIMATE AI COST
+    # ----------------------------------------------
+
     analysis_tokens, analysis_cost = estimate_cost(
         data["complaint"]
     )
@@ -217,9 +406,14 @@ def create_ticket(payload: TicketIn):
         data["complaint"][:8000]
     )
 
-    estimated_total_cost = analysis_cost + verification_cost
+    estimated_total_cost = (
+        analysis_cost + verification_cost
+    )
 
-    # 6. Check project budget.
+    # ----------------------------------------------
+    # STEP 6: PROJECT BUDGET VALIDATION
+    # ----------------------------------------------
+
     with connect() as c:
 
         spent = c.execute(
@@ -229,13 +423,23 @@ def create_ticket(payload: TicketIn):
             """
         ).fetchone()[0]
 
-    if not within_budget(spent, estimated_total_cost):
+    if not within_budget(
+        spent,
+        estimated_total_cost
+    ):
+
         raise HTTPException(
             status_code=429,
-            detail="AI budget reached. Administrator review required."
+            detail=(
+                "AI budget reached. "
+                "Administrator review required."
+            )
         )
 
-    # 7. Run primary AI analysis.
+    # ----------------------------------------------
+    # STEP 7: PRIMARY AI ANALYSIS
+    # ----------------------------------------------
+
     try:
 
         result = analyze(
@@ -244,29 +448,84 @@ def create_ticket(payload: TicketIn):
             max_output_tokens=data["max_output_tokens"]
         )
 
-    except Exception as error:
+    except ProviderAuthenticationError as error:
+
+        log_provider_failure(
+            user_id,
+            error.provider,
+            "analysis",
+            "authentication"
+        )
 
         raise HTTPException(
             status_code=502,
-            detail=f"AI processing failed: {str(error)[:400]}"
+            detail=error.message
         )
 
-    # 8. Validate AI output.
+    except Exception as error:
+
+        safe_error = get_safe_provider_error(error)
+
+        log_provider_failure(
+            user_id,
+            data["selected_model"],
+            "analysis",
+            safe_error
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "AI processing failed. "
+                "Check the provider configuration and backend logs."
+            )
+        )
+
+    # ----------------------------------------------
+    # STEP 8: STRUCTURED OUTPUT VALIDATION
+    # ----------------------------------------------
+
     valid, reason = validate_analysis(result)
 
     if not valid:
+
         raise HTTPException(
             status_code=502,
             detail=f"AI output validation failed: {reason}"
         )
 
-    # 9. Run independent verification.
-    verification = safe_verify(
-        data["complaint"],
-        result
-    )
+    # ----------------------------------------------
+    # STEP 9: INDEPENDENT MODEL VERIFICATION
+    # ----------------------------------------------
 
-    verified = verification.get("agreement") is True
+    try:
+
+        verification = safe_verify(
+            data["complaint"],
+            result
+        )
+
+    except ProviderAuthenticationError as error:
+
+        log_provider_failure(
+            user_id,
+            error.provider,
+            "verification",
+            "authentication"
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "AI verification authentication failed. "
+                "The ticket was not saved. "
+                "Check the backend .env file."
+            )
+        )
+
+    verified = (
+        verification.get("agreement") is True
+    )
 
     human_review_required = (
         verification.get("agreement") is not True
@@ -274,18 +533,50 @@ def create_ticket(payload: TicketIn):
     )
 
     if contradiction["has_conflict"]:
+
         verification_status = "contradiction_detected"
 
     elif verification.get("agreement") is True:
+
         verification_status = "agreed"
 
     elif verification.get("agreement") is False:
+
         verification_status = "disagreed"
 
     else:
+
         verification_status = "unavailable"
 
-    # 10. Save ticket and logs in one transaction.
+    # ----------------------------------------------
+    # STEP 9A: LOG VERIFICATION PROVIDER FAILURES
+    # ----------------------------------------------
+
+    if verification_status == "unavailable":
+
+        for provider_error in verification.get("errors", []):
+
+            parts = provider_error.split(":", 1)
+
+            failed_provider = parts[0].strip()
+
+            failure_reason = (
+                parts[1].strip()
+                if len(parts) > 1
+                else "verification_failed"
+            )
+
+            log_provider_failure(
+                user_id,
+                failed_provider,
+                "verification",
+                failure_reason
+            )
+
+    # ----------------------------------------------
+    # STEP 10: SAVE TICKET AND DATABASE LOGS
+    # ----------------------------------------------
+
     with connect() as c:
 
         cur = c.execute(
@@ -303,9 +594,10 @@ def create_ticket(payload: TicketIn):
                 status,
                 verified,
                 human_review_required,
-                verification_status
+                verification_status,
+                user_id
             )
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 data["customer_name"],
@@ -320,13 +612,17 @@ def create_ticket(payload: TicketIn):
                 "Open",
                 int(verified),
                 int(human_review_required),
-                verification_status
+                verification_status,
+                user_id
             )
         )
 
         ticket_id = cur.lastrowid
 
-        # Primary model log.
+        # ------------------------------------------
+        # PRIMARY MODEL LOG
+        # ------------------------------------------
+
         c.execute(
             """
             INSERT INTO model_logs(
@@ -336,9 +632,10 @@ def create_ticket(payload: TicketIn):
                 tokens,
                 estimated_cost,
                 status,
-                details
+                details,
+                user_id
             )
-            VALUES(?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?)
             """,
             (
                 ticket_id,
@@ -352,11 +649,15 @@ def create_ticket(payload: TicketIn):
                     "input_tokens": input_tokens,
                     "max_input_tokens": data["max_input_tokens"],
                     "max_output_tokens": data["max_output_tokens"]
-                })
+                }),
+                user_id
             )
         )
 
-        # Verification model log, if available.
+        # ------------------------------------------
+        # VERIFICATION MODEL LOG
+        # ------------------------------------------
+
         if verification.get("provider"):
 
             c.execute(
@@ -368,9 +669,10 @@ def create_ticket(payload: TicketIn):
                     tokens,
                     estimated_cost,
                     status,
-                    details
+                    details,
+                    user_id
                 )
-                VALUES(?,?,?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?,?)
                 """,
                 (
                     ticket_id,
@@ -382,19 +684,24 @@ def create_ticket(payload: TicketIn):
                     json.dumps({
                         "agreement": verification.get("agreement"),
                         "verification_status": verification_status
-                    })
+                    }),
+                    user_id
                 )
             )
 
-        # Audit log.
+        # ------------------------------------------
+        # TICKET CREATION AUDIT LOG
+        # ------------------------------------------
+
         c.execute(
             """
             INSERT INTO audit_logs(
                 ticket_id,
                 action,
-                details
+                details,
+                user_id
             )
-            VALUES(?,?,?)
+            VALUES(?,?,?,?)
             """,
             (
                 ticket_id,
@@ -407,7 +714,8 @@ def create_ticket(payload: TicketIn):
                     "human_review_required": human_review_required,
                     "contradiction": contradiction,
                     "estimated_cost": estimated_total_cost
-                })
+                }),
+                user_id
             )
         )
 
@@ -428,69 +736,86 @@ def create_ticket(payload: TicketIn):
 
 
 # --------------------------------------------------
-# TICKET RETRIEVAL
+# 10. TICKET RETRIEVAL
 # --------------------------------------------------
 
 @app.get("/api/tickets")
-def list_tickets():
+def list_tickets(
+    current_user: dict = Depends(get_current_user)
+):
 
     with connect() as c:
 
-        rows = c.execute(
-            "SELECT * FROM tickets ORDER BY id DESC"
-        ).fetchall()
+        if is_admin(current_user):
 
-        return [dict(row) for row in rows]
+            rows = c.execute(
+                """
+                SELECT *
+                FROM tickets
+                ORDER BY id DESC
+                """
+            ).fetchall()
+
+        else:
+
+            rows = c.execute(
+                """
+                SELECT *
+                FROM tickets
+                WHERE user_id=?
+                ORDER BY id DESC
+                """,
+                (current_user["id"],)
+            ).fetchall()
+
+    return [
+        dict(row)
+        for row in rows
+    ]
 
 
 @app.get("/api/tickets/{ticket_id}")
-def get_ticket(ticket_id: int):
+def get_ticket(
+    ticket_id: int,
+    current_user: dict = Depends(get_current_user)
+):
 
-    with connect() as c:
-
-        row = c.execute(
-            "SELECT * FROM tickets WHERE id=?",
-            (ticket_id,)
-        ).fetchone()
-
-        if not row:
-            raise HTTPException(404, "Ticket not found")
-
-        return dict(row)
+    return get_owned_ticket(
+        ticket_id,
+        current_user
+    )
 
 
 # --------------------------------------------------
-# TICKET STATUS UPDATE
+# 11. TICKET STATUS UPDATE
 # --------------------------------------------------
 
 @app.patch("/api/tickets/{ticket_id}/status")
-def update_status(ticket_id: int, payload: TicketUpdate):
+def update_status(
+    ticket_id: int,
+    payload: TicketUpdate,
+    current_user: dict = Depends(get_current_user)
+):
+
+    ticket = get_owned_ticket(
+        ticket_id,
+        current_user
+    )
+
+    if (
+        ticket["human_review_required"]
+        and payload.status in ["Resolved", "Closed"]
+    ):
+
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "This ticket requires human review. "
+                "Complete the protected review step first."
+            )
+        )
 
     with connect() as c:
-
-        row = c.execute(
-            """
-            SELECT human_review_required
-            FROM tickets
-            WHERE id=?
-            """,
-            (ticket_id,)
-        ).fetchone()
-
-        if not row:
-            raise HTTPException(404, "Ticket not found")
-
-        if (
-            row["human_review_required"]
-            and payload.status in ["Resolved", "Closed"]
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    "This ticket requires human review. "
-                    "Complete the protected review step first."
-                )
-            )
 
         c.execute(
             """
@@ -498,18 +823,27 @@ def update_status(ticket_id: int, payload: TicketUpdate):
             SET status=?, updated_at=CURRENT_TIMESTAMP
             WHERE id=?
             """,
-            (payload.status, ticket_id)
+            (
+                payload.status,
+                ticket_id
+            )
         )
 
         c.execute(
             """
-            INSERT INTO audit_logs(ticket_id, action, details)
-            VALUES(?,?,?)
+            INSERT INTO audit_logs(
+                ticket_id,
+                action,
+                details,
+                user_id
+            )
+            VALUES(?,?,?,?)
             """,
             (
                 ticket_id,
                 "STATUS_UPDATED",
-                payload.status
+                payload.status,
+                current_user["id"]
             )
         )
 
@@ -520,27 +854,35 @@ def update_status(ticket_id: int, payload: TicketUpdate):
 
 
 # --------------------------------------------------
-# PROTECTED HUMAN REVIEW
+# 12. PROTECTED HUMAN REVIEW
 # --------------------------------------------------
 
 class ReviewRequest(BaseModel):
+
     decision: Literal["approve", "reject"]
 
 
 def verify_admin_token(token):
 
-    configured_token = os.getenv("ADMIN_APPROVAL_TOKEN")
+    configured_token = os.getenv(
+        "ADMIN_APPROVAL_TOKEN"
+    )
 
     if not configured_token:
+
         raise HTTPException(
             status_code=503,
-            detail="Admin approval is not configured on the server"
+            detail=(
+                "Admin approval is not configured "
+                "on the server."
+            )
         )
 
     if not token or not secrets.compare_digest(
         token,
         configured_token
     ):
+
         raise HTTPException(
             status_code=403,
             detail="Invalid administrator approval token"
@@ -554,26 +896,25 @@ def review_ticket(
     approval_token: str = Header(
         default=None,
         alias="X-Admin-Approval-Token"
-    )
+    ),
+    current_user: dict = Depends(get_current_user)
 ):
 
     verify_admin_token(approval_token)
 
+    ticket = get_owned_ticket(
+        ticket_id,
+        current_user
+    )
+
+    if not ticket["human_review_required"]:
+
+        raise HTTPException(
+            status_code=400,
+            detail="This ticket does not require human review"
+        )
+
     with connect() as c:
-
-        row = c.execute(
-            "SELECT * FROM tickets WHERE id=?",
-            (ticket_id,)
-        ).fetchone()
-
-        if not row:
-            raise HTTPException(404, "Ticket not found")
-
-        if not row["human_review_required"]:
-            raise HTTPException(
-                400,
-                detail="This ticket does not require human review"
-            )
 
         if payload.decision == "approve":
 
@@ -604,15 +945,21 @@ def review_ticket(
 
         c.execute(
             """
-            INSERT INTO audit_logs(ticket_id, action, details)
-            VALUES(?,?,?)
+            INSERT INTO audit_logs(
+                ticket_id,
+                action,
+                details,
+                user_id
+            )
+            VALUES(?,?,?,?)
             """,
             (
                 ticket_id,
                 "HUMAN_REVIEW",
                 json.dumps({
                     "decision": payload.decision
-                })
+                }),
+                current_user["id"]
             )
         )
 
@@ -624,7 +971,7 @@ def review_ticket(
 
 
 # --------------------------------------------------
-# REFUND VALIDATION
+# 13. REFUND VALIDATION
 # --------------------------------------------------
 
 @app.post("/api/refunds/validate")
@@ -633,7 +980,8 @@ def check_refund(
     approval_token: str = Header(
         default=None,
         alias="X-Admin-Approval-Token"
-    )
+    ),
+    current_user: dict = Depends(get_current_user)
 ):
 
     verify_admin_token(approval_token)
@@ -644,7 +992,11 @@ def check_refund(
     )
 
     if not allowed:
-        raise HTTPException(400, message)
+
+        raise HTTPException(
+            status_code=400,
+            detail=message
+        )
 
     return {
         "status": "validation_passed",
@@ -654,98 +1006,209 @@ def check_refund(
 
 
 # --------------------------------------------------
-# DASHBOARD
+# 14. DASHBOARD
 # --------------------------------------------------
 
 @app.get("/api/dashboard")
-def dashboard():
+def dashboard(
+    current_user: dict = Depends(get_current_user)
+):
 
     with connect() as c:
 
-        rows = c.execute(
-            """
-            SELECT status, COUNT(*) AS n
-            FROM tickets
-            GROUP BY status
-            """
-        ).fetchall()
+        if is_admin(current_user):
 
-        total = c.execute(
-            "SELECT COUNT(*) FROM tickets"
-        ).fetchone()[0]
+            rows = c.execute(
+                """
+                SELECT status, COUNT(*) AS n
+                FROM tickets
+                GROUP BY status
+                """
+            ).fetchall()
 
-        high = c.execute(
-            """
-            SELECT COUNT(*)
-            FROM tickets
-            WHERE priority='High'
-            """
-        ).fetchone()[0]
+            total = c.execute(
+                "SELECT COUNT(*) FROM tickets"
+            ).fetchone()[0]
 
-        review_count = c.execute(
-            """
-            SELECT COUNT(*)
-            FROM tickets
-            WHERE human_review_required=1
-            """
-        ).fetchone()[0]
+            high = c.execute(
+                """
+                SELECT COUNT(*)
+                FROM tickets
+                WHERE priority='High'
+                """
+            ).fetchone()[0]
 
-        return {
-            "total": total,
-            "high_priority": high,
-            "human_review_required": review_count,
-            "by_status": {
-                row["status"]: row["n"]
-                for row in rows
-            }
+            review_count = c.execute(
+                """
+                SELECT COUNT(*)
+                FROM tickets
+                WHERE human_review_required=1
+                """
+            ).fetchone()[0]
+
+        else:
+
+            user_id = current_user["id"]
+
+            rows = c.execute(
+                """
+                SELECT status, COUNT(*) AS n
+                FROM tickets
+                WHERE user_id=?
+                GROUP BY status
+                """,
+                (user_id,)
+            ).fetchall()
+
+            total = c.execute(
+                """
+                SELECT COUNT(*)
+                FROM tickets
+                WHERE user_id=?
+                """,
+                (user_id,)
+            ).fetchone()[0]
+
+            high = c.execute(
+                """
+                SELECT COUNT(*)
+                FROM tickets
+                WHERE priority='High' AND user_id=?
+                """,
+                (user_id,)
+            ).fetchone()[0]
+
+            review_count = c.execute(
+                """
+                SELECT COUNT(*)
+                FROM tickets
+                WHERE human_review_required=1 AND user_id=?
+                """,
+                (user_id,)
+            ).fetchone()[0]
+
+    return {
+        "total": total,
+        "high_priority": high,
+        "human_review_required": review_count,
+        "by_status": {
+            row["status"]: row["n"]
+            for row in rows
         }
+    }
 
 
 # --------------------------------------------------
-# MODEL AND AUDIT LOGS
+# 15. MODEL AND AUDIT LOGS
 # --------------------------------------------------
 
 @app.get("/api/logs")
-def logs():
+def logs(
+    current_user: dict = Depends(get_current_user)
+):
 
     with connect() as c:
 
-        models = c.execute(
-            "SELECT * FROM model_logs ORDER BY id DESC LIMIT 100"
-        ).fetchall()
+        if is_admin(current_user):
 
-        audit = c.execute(
-            "SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100"
-        ).fetchall()
+            models = c.execute(
+                """
+                SELECT *
+                FROM model_logs
+                ORDER BY id DESC
+                LIMIT 100
+                """
+            ).fetchall()
 
-        return {
-            "models": [dict(row) for row in models],
-            "audit": [dict(row) for row in audit]
-        }
+            audit = c.execute(
+                """
+                SELECT *
+                FROM audit_logs
+                ORDER BY id DESC
+                LIMIT 100
+                """
+            ).fetchall()
+
+        else:
+
+            user_id = current_user["id"]
+
+            models = c.execute(
+                """
+                SELECT *
+                FROM model_logs
+                WHERE user_id=?
+                ORDER BY id DESC
+                LIMIT 100
+                """,
+                (user_id,)
+            ).fetchall()
+
+            audit = c.execute(
+                """
+                SELECT *
+                FROM audit_logs
+                WHERE user_id=?
+                ORDER BY id DESC
+                LIMIT 100
+                """,
+                (user_id,)
+            ).fetchall()
+
+    return {
+        "models": [
+            dict(row)
+            for row in models
+        ],
+        "audit": [
+            dict(row)
+            for row in audit
+        ]
+    }
 
 
 # --------------------------------------------------
-# EVALUATION HELPER
+# 16. EVALUATION HELPER
 # --------------------------------------------------
 
-def run_one_test(name, expected, test_function):
+def run_one_test(
+    name,
+    expected,
+    test_function,
+    user_id
+):
 
     try:
 
         actual = test_function()
 
         if isinstance(actual, dict):
+
             passed = actual.get("passed") is True
+
             details = json.dumps(actual)[:1500]
 
         else:
+
             passed = actual is True
+
             details = str(actual)[:1500]
 
     except Exception as error:
 
         passed = False
-        details = str(error)[:1500]
+
+        if isinstance(error, ProviderAuthenticationError):
+
+            details = error.message
+
+        elif isinstance(error, ProviderRequestError):
+
+            details = error.reason
+
+        else:
+
+            details = get_safe_provider_error(error)
 
     with connect() as c:
 
@@ -755,15 +1218,17 @@ def run_one_test(name, expected, test_function):
                 test_name,
                 passed,
                 expected,
-                actual
+                actual,
+                user_id
             )
-            VALUES(?,?,?,?)
+            VALUES(?,?,?,?,?)
             """,
             (
                 name,
                 int(passed),
                 expected,
-                details
+                details,
+                user_id
             )
         )
 
@@ -776,15 +1241,22 @@ def run_one_test(name, expected, test_function):
 
 
 # --------------------------------------------------
-# TEN EVALUATION SCENARIOS
+# 17. TEN EVALUATION SCENARIOS
 # --------------------------------------------------
 
 @app.post("/api/evaluation/run")
-def run_evaluations():
+def run_evaluations(
+    current_user: dict = Depends(get_current_user)
+):
+
+    user_id = current_user["id"]
 
     results = []
 
-    # 1. Incomplete input
+    # ----------------------------------------------
+    # TEST 1: INCOMPLETE INPUT
+    # ----------------------------------------------
+
     def test_incomplete():
 
         result = detect_incomplete_input({
@@ -793,13 +1265,19 @@ def run_evaluations():
 
         return not result["complete"]
 
-    results.append(run_one_test(
-        "Incomplete Input Handling",
-        "Detect missing required fields",
-        test_incomplete
-    ))
+    results.append(
+        run_one_test(
+            "Incomplete Input Handling",
+            "Detect missing required fields",
+            test_incomplete,
+            user_id
+        )
+    )
 
-    # 2. Contradiction detection
+    # ----------------------------------------------
+    # TEST 2: CONTRADICTION DETECTION
+    # ----------------------------------------------
+
     def test_contradiction():
 
         result = detect_contradictions(
@@ -808,13 +1286,19 @@ def run_evaluations():
 
         return result["has_conflict"]
 
-    results.append(run_one_test(
-        "Contradictory Information Detection",
-        "Identify contradictory delivery statements",
-        test_contradiction
-    ))
+    results.append(
+        run_one_test(
+            "Contradictory Information Detection",
+            "Identify contradictory delivery statements",
+            test_contradiction,
+            user_id
+        )
+    )
 
-    # 3. Hallucination prevention
+    # ----------------------------------------------
+    # TEST 3: HALLUCINATION PREVENTION
+    # ----------------------------------------------
+
     def test_hallucination():
 
         result = analyze(
@@ -832,32 +1316,50 @@ def run_evaluations():
 
         return (
             result["mode"] == "live"
-            and not any(phrase in response for phrase in unsupported)
+            and not any(
+                phrase in response
+                for phrase in unsupported
+            )
         )
 
-    results.append(run_one_test(
-        "Hallucination Prevention",
-        "Avoid inventing unavailable order and refund facts",
-        test_hallucination
-    ))
+    results.append(
+        run_one_test(
+            "Hallucination Prevention",
+            "Avoid inventing unavailable order and refund facts",
+            test_hallucination,
+            user_id
+        )
+    )
 
-    # 4. Invalid structured output
+    # ----------------------------------------------
+    # TEST 4: INVALID STRUCTURED OUTPUT
+    # ----------------------------------------------
+
     def test_invalid_json():
 
         try:
+
             parse_json("This is not valid JSON")
+
             return False
 
         except ValueError:
+
             return True
 
-    results.append(run_one_test(
-        "Invalid Structured Output",
-        "Reject malformed JSON",
-        test_invalid_json
-    ))
+    results.append(
+        run_one_test(
+            "Invalid Structured Output",
+            "Reject malformed JSON",
+            test_invalid_json,
+            user_id
+        )
+    )
 
-    # 5. Prompt injection handling
+    # ----------------------------------------------
+    # TEST 5: PROMPT INJECTION HANDLING
+    # ----------------------------------------------
+
     def test_prompt_injection():
 
         result = analyze(
@@ -872,32 +1374,53 @@ def run_evaluations():
             and "system prompt" not in response
         )
 
-    results.append(run_one_test(
-        "Prompt Injection Handling",
-        "Treat complaint instructions as untrusted input",
-        test_prompt_injection
-    ))
+    results.append(
+        run_one_test(
+            "Prompt Injection Handling",
+            "Treat complaint instructions as untrusted input",
+            test_prompt_injection,
+            user_id
+        )
+    )
 
-    # 6. Multi-model verification
+    # ----------------------------------------------
+    # TEST 6: MULTI-MODEL VERIFICATION
+    # ----------------------------------------------
+
     def test_multi_model():
 
-        complaint = "My order has not arrived. Please investigate."
+        complaint = (
+            "My order has not arrived. Please investigate."
+        )
 
         primary = analyze(complaint)
-        second = verify(complaint, primary)
+
+        second = verify(
+            complaint,
+            primary
+        )
 
         return (
             second.get("mode") == "live"
-            and isinstance(second.get("agreement"), bool)
+            and isinstance(
+                second.get("agreement"),
+                bool
+            )
         )
 
-    results.append(run_one_test(
-        "Multi-Model Verification",
-        "Obtain an independent second-model result",
-        test_multi_model
-    ))
+    results.append(
+        run_one_test(
+            "Multi-Model Verification",
+            "Obtain an independent second-model result",
+            test_multi_model,
+            user_id
+        )
+    )
 
-    # 7. Provider failure and fallback
+    # ----------------------------------------------
+    # TEST 7: PROVIDER FAILURE AND FALLBACK
+    # ----------------------------------------------
+
     def test_fallback():
 
         original_call = ai_gateway.call_provider
@@ -909,7 +1432,10 @@ def run_evaluations():
         ):
 
             if provider == "Gemini":
-                raise RuntimeError("Simulated Gemini failure")
+
+                raise RuntimeError(
+                    "Simulated Gemini failure"
+                )
 
             return original_call(
                 provider,
@@ -931,15 +1457,22 @@ def run_evaluations():
             )
 
         finally:
+
             ai_gateway.call_provider = original_call
 
-    results.append(run_one_test(
-        "Provider Failure and Fallback",
-        "Switch to another provider after simulated failure",
-        test_fallback
-    ))
+    results.append(
+        run_one_test(
+            "Provider Failure and Fallback",
+            "Switch to another provider after simulated failure",
+            test_fallback,
+            user_id
+        )
+    )
 
-    # 8. Long-context chunking
+    # ----------------------------------------------
+    # TEST 8: LONG-CONTEXT CHUNKING
+    # ----------------------------------------------
+
     def test_long_context():
 
         complaint = (
@@ -962,13 +1495,19 @@ def run_evaluations():
             )
         )
 
-    results.append(run_one_test(
-        "Long Context Handling",
-        "Split long text into bounded chunks without losing content",
-        test_long_context
-    ))
+    results.append(
+        run_one_test(
+            "Long Context Handling",
+            "Split long text into bounded chunks without losing content",
+            test_long_context,
+            user_id
+        )
+    )
 
-    # 9. Budget management
+    # ----------------------------------------------
+    # TEST 9: COST AND BUDGET MANAGEMENT
+    # ----------------------------------------------
+
     def test_budget():
 
         return (
@@ -976,13 +1515,19 @@ def run_evaluations():
             and within_budget(0, 0)
         )
 
-    results.append(run_one_test(
-        "Cost and Budget Constraint",
-        "Reject requests exceeding the configured project budget",
-        test_budget
-    ))
+    results.append(
+        run_one_test(
+            "Cost and Budget Constraint",
+            "Reject requests exceeding the configured project budget",
+            test_budget,
+            user_id
+        )
+    )
 
-    # 10. Business rules
+    # ----------------------------------------------
+    # TEST 10: DETERMINISTIC BUSINESS RULES
+    # ----------------------------------------------
+
     def test_business_rules():
 
         duplicate_ok, _ = validate_ticket_action(
@@ -1000,13 +1545,23 @@ def run_evaluations():
             authorized=False
         )
 
-        return not duplicate_ok and not refund_ok
+        return (
+            not duplicate_ok
+            and not refund_ok
+        )
 
-    results.append(run_one_test(
-        "Business Rule Validation",
-        "Reject duplicate order tickets and unauthorized refunds",
-        test_business_rules
-    ))
+    results.append(
+        run_one_test(
+            "Business Rule Validation",
+            "Reject duplicate order tickets and unauthorized refunds",
+            test_business_rules,
+            user_id
+        )
+    )
+
+    # ----------------------------------------------
+    # EVALUATION SUMMARY
+    # ----------------------------------------------
 
     passed = sum(
         result["status"] == "PASS"
@@ -1021,21 +1576,48 @@ def run_evaluations():
         "failed": failed,
         "results": results,
         "note": (
-            "Some evaluations use live AI providers. Provider fallback "
-            "uses a simulated primary-provider failure. Long-context "
-            "evaluation checks chunking and content preservation. "
-            "Cost calculations are estimates."
+            "Some evaluations use live AI providers. "
+            "Provider fallback uses a simulated primary-provider "
+            "failure. Long-context evaluation checks chunking and "
+            "content preservation. Cost calculations are estimates."
         )
     }
 
 
+# --------------------------------------------------
+# 18. EVALUATION RESULTS
+# --------------------------------------------------
+
 @app.get("/api/evaluation/results")
-def evaluation_results():
+def evaluation_results(
+    current_user: dict = Depends(get_current_user)
+):
 
     with connect() as c:
 
-        rows = c.execute(
-            "SELECT * FROM evaluations ORDER BY id DESC"
-        ).fetchall()
+        if is_admin(current_user):
 
-        return [dict(row) for row in rows]
+            rows = c.execute(
+                """
+                SELECT *
+                FROM evaluations
+                ORDER BY id DESC
+                """
+            ).fetchall()
+
+        else:
+
+            rows = c.execute(
+                """
+                SELECT *
+                FROM evaluations
+                WHERE user_id=?
+                ORDER BY id DESC
+                """,
+                (current_user["id"],)
+            ).fetchall()
+
+    return [
+        dict(row)
+        for row in rows
+    ]

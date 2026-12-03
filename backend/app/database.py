@@ -35,7 +35,6 @@ DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 def connect():
 
     conn = sqlite3.connect(DB_PATH, timeout=30)
-
     conn.row_factory = sqlite3.Row
 
     try:
@@ -60,31 +59,67 @@ def connect():
 
 def migrate_database(conn):
 
-    columns = {
+    # Existing ticket columns
+    ticket_columns = {
         row["name"]
         for row in conn.execute(
             "PRAGMA table_info(tickets)"
         ).fetchall()
     }
 
-    new_columns = {
-        "human_review_required":
-            "INTEGER DEFAULT 0",
-
-        "verification_status":
-            "TEXT DEFAULT 'pending'",
-
-        "updated_at":
-            "TEXT"
+    new_ticket_columns = {
+        "human_review_required": "INTEGER DEFAULT 0",
+        "verification_status": "TEXT DEFAULT 'pending'",
+        "updated_at": "TEXT",
+        "user_id": "INTEGER"
     }
 
-    for column, definition in new_columns.items():
+    for column, definition in new_ticket_columns.items():
 
-        if column not in columns:
+        if column not in ticket_columns:
 
             conn.execute(
                 f"ALTER TABLE tickets ADD COLUMN {column} {definition}"
             )
+
+    # Existing model log columns
+    model_columns = {
+        row["name"]
+        for row in conn.execute(
+            "PRAGMA table_info(model_logs)"
+        ).fetchall()
+    }
+
+    if "user_id" not in model_columns:
+        conn.execute(
+            "ALTER TABLE model_logs ADD COLUMN user_id INTEGER"
+        )
+
+    # Existing audit log columns
+    audit_columns = {
+        row["name"]
+        for row in conn.execute(
+            "PRAGMA table_info(audit_logs)"
+        ).fetchall()
+    }
+
+    if "user_id" not in audit_columns:
+        conn.execute(
+            "ALTER TABLE audit_logs ADD COLUMN user_id INTEGER"
+        )
+
+    # Existing evaluation columns
+    evaluation_columns = {
+        row["name"]
+        for row in conn.execute(
+            "PRAGMA table_info(evaluations)"
+        ).fetchall()
+    }
+
+    if "user_id" not in evaluation_columns:
+        conn.execute(
+            "ALTER TABLE evaluations ADD COLUMN user_id INTEGER"
+        )
 
 
 # --------------------------------------------------
@@ -156,10 +191,10 @@ def init_db():
 
         """)
 
-        # Add new fields without deleting existing records.
+        # Apply migrations without deleting old records.
         migrate_database(c)
 
-        # Improve database search performance.
+        # Performance indexes.
         c.executescript("""
 
         CREATE INDEX IF NOT EXISTS idx_tickets_email
@@ -171,19 +206,31 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_tickets_created
         ON tickets(created_at);
 
+        CREATE INDEX IF NOT EXISTS idx_tickets_user
+        ON tickets(user_id);
+
         CREATE INDEX IF NOT EXISTS idx_model_logs_ticket
         ON model_logs(ticket_id);
+
+        CREATE INDEX IF NOT EXISTS idx_model_logs_user
+        ON model_logs(user_id);
 
         CREATE INDEX IF NOT EXISTS idx_audit_logs_ticket
         ON audit_logs(ticket_id);
 
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_user
+        ON audit_logs(user_id);
+
         CREATE INDEX IF NOT EXISTS idx_evaluations_test
         ON evaluations(test_name);
+
+        CREATE INDEX IF NOT EXISTS idx_evaluations_user
+        ON evaluations(user_id);
 
         """)
 
     return {
         "status": "success",
         "database": str(DB_PATH),
-        "message": "Database initialized successfully"
+        "message": "Database initialized and migrations completed"
     }
